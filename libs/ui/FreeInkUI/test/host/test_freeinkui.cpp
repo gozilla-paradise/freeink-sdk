@@ -6207,7 +6207,46 @@ void testRuntimeGridSpans() {
   CHECK_EQ(emitted, 2);
 }
 
+
+// fill()'s row-at-a-time path for black/white must set exactly the pixels
+// plot() would: checked against 1-px lines (drawn by plot) for random
+// rectangles, clips and all four orientations, over random backgrounds.
+static void testSolidFillMatchesPlot() {
+  constexpr int16_t W = 43, H = 26, WB = 6;
+  uint32_t seed = 0x5eed1234u;
+  auto rnd = [&](int n) {
+    seed = seed * 1103515245u + 12345u;
+    return static_cast<int>((seed >> 16) % static_cast<uint32_t>(n));
+  };
+  const Orientation orientations[] = {Orientation::Portrait, Orientation::PortraitInverted,
+                                      Orientation::LandscapeClockwise, Orientation::LandscapeCounterClockwise};
+  int mismatches = 0;
+  for (const Orientation o : orientations) {
+    for (int iter = 0; iter < 400; ++iter) {
+      uint8_t a[WB * H], b[WB * H];
+      for (int i = 0; i < WB * H; ++i) a[i] = b[i] = static_cast<uint8_t>(rnd(256));
+      DisplayTarget fast(a, W, H, WB, o), slow(b, W, H, WB, o);
+      if (rnd(3) == 0) {
+        const Rect clip{static_cast<int16_t>(rnd(30) - 4), static_cast<int16_t>(rnd(30) - 4),
+                        static_cast<int16_t>(rnd(40)), static_cast<int16_t>(rnd(40))};
+        fast.setClipRect(clip);
+        slow.setClipRect(clip);
+      }
+      const Rect r{static_cast<int16_t>(rnd(50) - 6), static_cast<int16_t>(rnd(50) - 6),
+                   static_cast<int16_t>(rnd(50)), static_cast<int16_t>(rnd(50))};
+      const Paint paint = Paint::solid(rnd(2) ? Color::Black : Color::White);
+      fast.fill(r, paint);
+      for (int16_t y = r.y; y < r.bottom(); ++y) {
+        if (r.width > 0) slow.line(Point{r.x, y}, Point{static_cast<int16_t>(r.right() - 1), y}, 1, paint);
+      }
+      if (memcmp(a, b, sizeof(a)) != 0) ++mismatches;
+    }
+  }
+  CHECK_EQ(mismatches, 0);
+}
+
 int main() {
+  testSolidFillMatchesPlot();
   testComponentStyleOverrides();
   testRuntimeGridSpans();
   testRect();

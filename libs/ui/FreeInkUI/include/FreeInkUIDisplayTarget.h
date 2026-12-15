@@ -29,6 +29,7 @@
 // CrossPoint's GfxRenderer: Portrait = 90° CW).
 
 #include <FreeInkUI.h>
+#include <string.h>
 #include <FreeInkUIFont.h>
 
 namespace freeink {
@@ -171,6 +172,7 @@ class DisplayTarget final : public DrawTarget {
       return;
     }
     if (paint.color == Color::Transparent) return;
+    if (radius == 0 && fillSolid(rect, paint.color)) return;
     for (int16_t y = rect.y; y < rect.bottom(); ++y) {
       for (int16_t x = rect.x; x < rect.right(); ++x) {
         if (radius > 0 && !insideRounded(rect, radius, corners, x, y)) continue;
@@ -322,6 +324,54 @@ class DisplayTarget final : public DrawTarget {
         return false;
     }
   }
+
+  // Square-cornered black or white fill, the same pixels as plot() per pixel
+  // but a whole physical row at a time (a full-screen clear is 384k plots
+  // otherwise). A logical rectangle is a physical rectangle in every
+  // orientation. False for colors that dither (they stay per pixel).
+  bool fillSolid(const Rect rect, const Color color) {
+    if (color != Color::Black && color != Color::White) return false;
+    if (!fb_) return true;
+    const int32_t x0 = maxOf(rect.x, clip_.x, 0), y0 = maxOf(rect.y, clip_.y, 0);
+    const int32_t x1 = minOf(rect.right(), clip_.right(), w_), y1 = minOf(rect.bottom(), clip_.bottom(), h_);
+    if (x0 >= x1 || y0 >= y1) return true;
+    int32_t px0, px1, py0, py1;  // half-open, panel-native (see plot())
+    switch (orientation_) {
+      case Orientation::Portrait:
+        px0 = y0, px1 = y1, py0 = ph_ - x1, py1 = ph_ - x0;
+        break;
+      case Orientation::PortraitInverted:
+        px0 = pw_ - y1, px1 = pw_ - y0, py0 = x0, py1 = x1;
+        break;
+      case Orientation::LandscapeClockwise:
+        px0 = pw_ - x1, px1 = pw_ - x0, py0 = ph_ - y1, py1 = ph_ - y0;
+        break;
+      case Orientation::LandscapeCounterClockwise:
+      default:
+        px0 = x0, px1 = x1, py0 = y0, py1 = y1;
+        break;
+    }
+    const bool ink = color == Color::Black;  // ink clears bits (see plot())
+    const int32_t first = px0 >> 3, last = (px1 - 1) >> 3;
+    const uint8_t head = static_cast<uint8_t>(0xFF >> (px0 & 7));
+    const uint8_t tail = static_cast<uint8_t>(0xFF << (7 - ((px1 - 1) & 7)));
+    for (int32_t py = py0; py < py1; ++py) {
+      uint8_t* row = fb_ + py * pwb_;
+      if (first == last) {
+        applyMask(row[first], static_cast<uint8_t>(head & tail), ink);
+        continue;
+      }
+      applyMask(row[first], head, ink);
+      if (last - first > 1) memset(row + first + 1, ink ? 0x00 : 0xFF, static_cast<size_t>(last - first - 1));
+      applyMask(row[last], tail, ink);
+    }
+    return true;
+  }
+  static void applyMask(uint8_t& byte, const uint8_t mask, const bool ink) {
+    byte = ink ? static_cast<uint8_t>(byte & ~mask) : static_cast<uint8_t>(byte | mask);
+  }
+  static int32_t maxOf(int32_t a, int32_t b, int32_t c) { return a > b ? (a > c ? a : c) : (b > c ? b : c); }
+  static int32_t minOf(int32_t a, int32_t b, int32_t c) { return a < b ? (a < c ? a : c) : (b < c ? b : c); }
 
   void plot(const int16_t x, const int16_t y, const Color color) {
     if (!fb_ || !clip_.contains(x, y)) return;

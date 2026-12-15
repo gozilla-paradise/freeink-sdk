@@ -1963,6 +1963,41 @@ void prescanImages(BookSource& bookSource, const ZipCatalog* zip, BookSource& ch
 
 // --- ChapterLayoutSession ----------------------------------------------------
 
+namespace {
+
+constexpr int32_t kPlainChunk = 4096;
+
+// Plain text is "one chapter of <p> elements": paragraphs split on blank
+// lines, single newlines flow as spaces (the engine's whitespace collapse
+// handles that). UTF-8 assumed; a leading BOM is skipped. Feeds one chunk.
+void feedPlainText(LayoutEngine& engine, const char* buf, int32_t n, bool first,
+                   uint32_t& newlines) {
+  int32_t start = 0;
+  if (first && n >= 3 && static_cast<uint8_t>(buf[0]) == 0xEF &&
+      static_cast<uint8_t>(buf[1]) == 0xBB && static_cast<uint8_t>(buf[2]) == 0xBF) {
+    start = 3;  // UTF-8 BOM
+  }
+  int32_t runStart = start;
+  for (int32_t i = start; i < n; ++i) {
+    const char c = buf[i];
+    if (c == '\n') {
+      ++newlines;
+      if (newlines >= 2) {  // blank line = paragraph break
+        if (i > runStart) engine.onText(buf + runStart, i - runStart);
+        engine.onEndElement("p");
+        engine.onStartElement("p", nullptr);
+        runStart = i + 1;
+        newlines = 0;
+      }
+    } else if (c != '\r') {
+      newlines = 0;
+    }
+  }
+  if (n > runStart) engine.onText(buf + runStart, n - runStart);
+}
+
+}  // namespace
+
 class ChapterLayoutSession::CountingSink : public PageSink {
  public:
   explicit CountingSink(PageSink& inner) : inner_(inner) {}
@@ -2023,6 +2058,34 @@ BookStatus ChapterLayoutSession::begin(BookSource& bookSource, const ZipCatalog*
   return BookStatus::Ok;
 }
 
+BookStatus ChapterLayoutSession::beginPlainText(BookSource& source, const LayoutParams& params,
+                                                Arena& scratch, PageSink& sink) {
+  abort();
+  if (params.font == nullptr || params.pageWidth <= 0 || params.pageHeight <= 0) {
+    return BookStatus::Unsupported;
+  }
+  bytesTotal_ = source.size();
+  auto* counting =
+      static_cast<CountingSink*>(scratch.alloc(sizeof(CountingSink), alignof(CountingSink)));
+  auto* engine =
+      static_cast<LayoutEngine*>(scratch.alloc(sizeof(LayoutEngine), alignof(LayoutEngine)));
+  textBuf_ = static_cast<char*>(scratch.alloc(kPlainChunk, 1));
+  if (counting == nullptr || engine == nullptr || textBuf_ == nullptr) return BookStatus::OutOfMemory;
+  counting = new (counting) CountingSink(sink);
+  engine = new (engine) LayoutEngine(source, nullptr, "", params, scratch, *counting);
+  countingSink_ = counting;
+  engine_ = engine;
+  if (!engine->init()) {
+    state_ = State::Failed;
+    return BookStatus::OutOfMemory;
+  }
+  text_ = &source;
+  engine->onStartElement("body", nullptr);
+  engine->onStartElement("p", nullptr);
+  state_ = State::Parsing;
+  return BookStatus::Ok;
+}
+
 BookStatus ChapterLayoutSession::step(uint32_t minNewPages) {
   if (state_ == State::Done) return BookStatus::Ok;
   if (state_ != State::Parsing) return BookStatus::Unsupported;
@@ -2033,10 +2096,28 @@ BookStatus ChapterLayoutSession::step(uint32_t minNewPages) {
   bool atEnd = false;
   BookStatus status = BookStatus::Ok;
   while (!atEnd && !engine->stopParse && counting->pages() - startPages < minNewPages) {
+    if (text_ != nullptr) {
+      const int32_t n = text_->readAt(textOffset_, textBuf_, kPlainChunk);
+      if (n < 0) {
+        status = BookStatus::IoError;
+        break;
+      }
+      if (n == 0) {
+        atEnd = true;
+        break;
+      }
+      feedPlainText(*engine, textBuf_, n, textOffset_ == 0, textNewlines_);
+      textOffset_ += static_cast<uint32_t>(n);
+      continue;
+    }
     status = sax_.feedChunk(&atEnd);
     if (status != BookStatus::Ok) break;
   }
   if (status == BookStatus::Ok && (atEnd || engine->stopParse)) {
+    if (text_ != nullptr) {
+      engine->onEndElement("p");
+      engine->onEndElement("body");
+    }
     if (!engine->finish()) status = BookStatus::OutOfMemory;
     if (status == BookStatus::Ok && engine->outOfMemory()) status = BookStatus::OutOfMemory;
     sax_.close();
@@ -2072,6 +2153,10 @@ void ChapterLayoutSession::abort() {
     countingSink_ = nullptr;
   }
   bytesTotal_ = 0;
+  text_ = nullptr;
+  textBuf_ = nullptr;
+  textOffset_ = 0;
+  textNewlines_ = 0;
   state_ = State::Idle;
 }
 
@@ -2108,54 +2193,26 @@ BookStatus ChapterLayout::layoutPlainText(BookSource& source, const LayoutParams
   }
   const size_t marked = scratch.mark();
   LayoutEngine engine(source, nullptr, "", params, scratch, sink);
-  char* buf = static_cast<char*>(scratch.alloc(4096, 1));
+  char* buf = static_cast<char*>(scratch.alloc(kPlainChunk, 1));
   if (!engine.init() || buf == nullptr) {
     scratch.release(marked);
     return BookStatus::OutOfMemory;
   }
 
-  // Plain text is "one chapter of <p> elements": paragraphs split on blank
-  // lines, single newlines flow as spaces (the engine's whitespace collapse
-  // handles that). UTF-8 assumed; a leading BOM is skipped.
   engine.onStartElement("body", nullptr);
   engine.onStartElement("p", nullptr);
   uint64_t offset = 0;
   uint32_t newlines = 0;
-  bool first = true;
   BookStatus status = BookStatus::Ok;
   for (;;) {
-    const int32_t n = source.readAt(offset, buf, 4096);
+    const int32_t n = source.readAt(offset, buf, kPlainChunk);
     if (n < 0) {
       status = BookStatus::IoError;
       break;
     }
     if (n == 0) break;
+    feedPlainText(engine, buf, n, offset == 0, newlines);
     offset += static_cast<uint32_t>(n);
-    int32_t start = 0;
-    if (first) {
-      first = false;
-      if (n >= 3 && static_cast<uint8_t>(buf[0]) == 0xEF &&
-          static_cast<uint8_t>(buf[1]) == 0xBB && static_cast<uint8_t>(buf[2]) == 0xBF) {
-        start = 3;  // UTF-8 BOM
-      }
-    }
-    int32_t runStart = start;
-    for (int32_t i = start; i < n; ++i) {
-      const char c = buf[i];
-      if (c == '\n') {
-        ++newlines;
-        if (newlines >= 2) {  // blank line = paragraph break
-          if (i > runStart) engine.onText(buf + runStart, i - runStart);
-          engine.onEndElement("p");
-          engine.onStartElement("p", nullptr);
-          runStart = i + 1;
-          newlines = 0;
-        }
-      } else if (c != '\r') {
-        newlines = 0;
-      }
-    }
-    if (n > runStart) engine.onText(buf + runStart, n - runStart);
     if (engine.stopParse) break;
   }
   engine.onEndElement("p");

@@ -189,6 +189,13 @@ class ChapterLayoutSession {
                    Arena& scratch, PageSink& sink, Arena* parseScratch = nullptr,
                    Arena* prescanScratch = nullptr);
 
+  // Plain UTF-8 text as one chapter of <p> paragraphs, exactly as
+  // ChapterLayout::layoutPlainText lays it out, but a few pages per step()
+  // (a large .txt shows its first page at once). `source` must outlive the
+  // session.
+  BookStatus beginPlainText(BookSource& source, const LayoutParams& params, Arena& scratch,
+                            PageSink& sink);
+
   // Feeds the parse until at least `minNewPages` more pages were delivered to
   // the sink or the chapter ends (granularity is one input chunk, so it can
   // overshoot by a page). On the final step the layout tail is flushed and
@@ -201,7 +208,7 @@ class ChapterLayoutSession {
   // Valid once done(): total extracted characters (progress denominator).
   uint32_t totalChars() const;
   // Input-side progress for estimated-total-pages: bytes fed / entry size.
-  uint64_t bytesConsumed() const { return sax_.bytesConsumed(); }
+  uint64_t bytesConsumed() const { return text_ != nullptr ? textOffset_ : sax_.bytesConsumed(); }
   uint64_t bytesTotal() const { return bytesTotal_; }
 
   // Tears down the parse (safe in any state). The owner resets the arenas.
@@ -217,6 +224,12 @@ class ChapterLayoutSession {
   void* countingSink_ = nullptr;  // CountingSink, placement-new'd in the arena
   uint64_t bytesTotal_ = 0;
   State state_ = State::Idle;
+  // Plain-text mode (beginPlainText): the source, read position, a 4 KB
+  // chunk buffer in the scratch arena and the line-break state.
+  BookSource* text_ = nullptr;
+  char* textBuf_ = nullptr;
+  uint64_t textOffset_ = 0;
+  uint32_t textNewlines_ = 0;
 };
 
 }  // namespace book

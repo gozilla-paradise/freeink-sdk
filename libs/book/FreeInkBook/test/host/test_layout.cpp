@@ -1425,6 +1425,73 @@ void testImages() {
   }
 }
 
+// ChapterLayoutSession::beginPlainText lays a .txt out exactly as
+// layoutPlainText does (same pages, same text, same total), a few pages per
+// step, across 4 KB chunk boundaries (a paragraph break straddles one).
+void testPlainTextSession() {
+  char path[1024];
+  std::snprintf(path, sizeof(path), "%s/long.txt", fixturesDir);
+  FILE* f = std::fopen(path, "wb");
+  CHECK(f != nullptr);
+  std::fputs("\xEF\xBB\xBF", f);
+  long written = 3;
+  for (int p = 0; written < 14000; ++p) {
+    char para[256];
+    const int n = std::snprintf(para, sizeof(para),
+                                "Paragraph %d of the long file, with enough words to wrap onto\nseveral "
+                                "lines of a narrow test page.%s",
+                                p, p % 3 == 0 ? "\r\n\r\n" : "\n\n");
+    // Put a blank-line break exactly across the first chunk boundary.
+    if (written < 4095 && written + n > 4095) {
+      for (; written < 4095; ++written) std::fputc('x', f);
+      std::fputs("\n\n", f);
+      written += 2;
+    }
+    std::fputs(para, f);
+    written += n;
+  }
+  std::fclose(f);
+
+  FakeFont font;
+  LayoutParams params = stickyParams(font);
+  uint32_t wholePages = 0, wholeChars = 0;
+  HostFileSource a;
+  CHECK(a.open(path));
+  CollectSink whole(params, font);
+  Arena scratch(scratchBuf, sizeof(scratchBuf));
+  CHECK_EQ(static_cast<int>(ChapterLayout::layoutPlainText(a, params, scratch, whole, &wholePages, &wholeChars)),
+           static_cast<int>(BookStatus::Ok));
+  CHECK(wholePages > 4);
+
+  HostFileSource b;
+  CHECK(b.open(path));
+  CollectSink stepped(params, font);
+  Arena arena(scratchBuf, sizeof(scratchBuf));
+  ChapterLayoutSession session;
+  CHECK_EQ(static_cast<int>(session.beginPlainText(b, params, arena, stepped)), static_cast<int>(BookStatus::Ok));
+  CHECK_EQ(stepped.pages, 0);  // nothing laid out before the first step
+  int steps = 0;
+  uint64_t lastConsumed = 0;
+  bool monotonic = true;
+  while (!session.done() && steps < 10000) {
+    CHECK_EQ(static_cast<int>(session.step(1)), static_cast<int>(BookStatus::Ok));
+    if (session.bytesConsumed() < lastConsumed) monotonic = false;
+    lastConsumed = session.bytesConsumed();
+    ++steps;
+  }
+  CHECK(session.done());
+  CHECK(steps > 2);  // incremental, not all at once
+  CHECK(monotonic);
+  CHECK_EQ(session.bytesConsumed(), session.bytesTotal());
+  CHECK_EQ(static_cast<uint32_t>(stepped.pages), wholePages);
+  CHECK_EQ(session.pagesEmitted(), wholePages);
+  CHECK_EQ(session.totalChars(), wholeChars);
+  CHECK_EQ(stepped.textLen, whole.textLen);
+  CHECK(std::memcmp(stepped.text, whole.text, whole.textLen) == 0);
+  CHECK_EQ(stepped.geometryViolations, 0);
+  session.abort();
+}
+
 void testPlainText() {
   // Write a .txt fixture: three paragraphs, single newlines inside one.
   char path[1024];
@@ -2190,6 +2257,7 @@ int main(int argc, char** argv) {
   testEarlyStop();
   testSplitParseArena();
   testChapterLayoutSession();
+  testPlainTextSession();
   testCssUnit();
   testStyledChapter();
   testInlineFontSizes();
