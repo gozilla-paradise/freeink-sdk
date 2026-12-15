@@ -126,6 +126,11 @@ bool SDCardManager::begin() {
 
 FsBlockDeviceInterface* SDCardManager::rawBlockDevice() { return _dev; }
 
+#if FREEINK_SD_SDMMC
+int SDCardManager::lastBlockErrorCode() const { return _dev ? _dev->lastErrorCode() : 0; }
+uint32_t SDCardManager::lastBlockErrorSector() const { return _dev ? _dev->lastErrorSector() : 0; }
+#endif
+
 FsBlockDeviceInterface* SDCardManager::detachFilesystemForRawAccess() {
   if (!initialized || !_dev) return nullptr;
   if (!syncFilesystem()) return nullptr;

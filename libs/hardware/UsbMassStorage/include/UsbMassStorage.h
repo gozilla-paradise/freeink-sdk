@@ -20,6 +20,16 @@ enum class UsbMassStorageState : uint8_t {
   IoError,
 };
 
+// What latched IoError: the request kind and its range, so an owner can show
+// or log more than "I/O error".
+struct UsbMassStorageError {
+  enum class Op : uint8_t { None, Read, Write, BadRequest, EjectSync, EndSync };
+  Op op = Op::None;
+  uint32_t lba = 0;
+  uint32_t offset = 0;
+  uint32_t bytes = 0;
+};
+
 }  // namespace freeink
 
 #if FREEINK_CAP_USB_MSC
@@ -64,6 +74,9 @@ class UsbMassStorage {
   void markAccessed() const;
   void markEjected() const;
   void markIoError() const;
+  void markIoError(UsbMassStorageError::Op op, uint32_t lba, uint32_t offset, uint32_t bytes) const;
+  // The request that latched the last IoError (op None if none did).
+  UsbMassStorageError lastError() const;
 
  private:
   // TinyUSB callbacks and the app loop run in separate FreeRTOS tasks on the
@@ -86,6 +99,7 @@ class UsbMassStorage {
   bool hostConnected() const { return false; }
   bool hostSuspended() const { return false; }
   bool disconnectHost() const { return false; }
+  UsbMassStorageError lastError() const { return {}; }
 };
 }  // namespace freeink
 

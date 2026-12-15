@@ -23,6 +23,8 @@ USBMSC gMsc;
 // Teardown waits here until the last accepted operation has actually finished.
 std::mutex gIoMutex;
 std::atomic<bool> gAccepting{false};
+// Written under gIoMutex (or before a session starts); read after the latch.
+UsbMassStorageError gLastError;
 UsbMassStorage* gOwner = nullptr;
 FsBlockDeviceInterface* gDev = nullptr;
 uint32_t gConfiguredSectors = 0;
@@ -43,7 +45,7 @@ int32_t mscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
   auto* const dev = gDev;
   auto* const owner = gOwner;
   if (!buffer || !isRangeValid(dev, lba, offset, bufsize)) {
-    if (owner) owner->markIoError();
+    if (owner) owner->markIoError(UsbMassStorageError::Op::BadRequest, lba, offset, bufsize);
     return -1;
   }
 
@@ -55,7 +57,7 @@ int32_t mscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
   if ((offset % kBlockSize) == 0 && (bufsize % kBlockSize) == 0) {
     const size_t sectors = bufsize / kBlockSize;
     if (!dev->readSectors(static_cast<Sector_t>(start / kBlockSize), output, sectors)) {
-      if (owner) owner->markIoError();
+      if (owner) owner->markIoError(UsbMassStorageError::Op::Read, lba, offset, bufsize);
       return -1;
     }
   } else {
@@ -64,7 +66,7 @@ int32_t mscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
       const size_t within = static_cast<size_t>(cursor % kBlockSize);
       const size_t count = std::min<size_t>(kBlockSize - within, remaining);
       if (!dev->readSector(sector, gSectorScratch)) {
-        if (owner) owner->markIoError();
+        if (owner) owner->markIoError(UsbMassStorageError::Op::Read, lba, offset, bufsize);
         return -1;
       }
       memcpy(output, gSectorScratch + within, count);
@@ -84,7 +86,7 @@ int32_t mscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsiz
   auto* const dev = gDev;
   auto* const owner = gOwner;
   if (!buffer || !isRangeValid(dev, lba, offset, bufsize)) {
-    if (owner) owner->markIoError();
+    if (owner) owner->markIoError(UsbMassStorageError::Op::BadRequest, lba, offset, bufsize);
     return -1;
   }
 
@@ -96,7 +98,7 @@ int32_t mscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsiz
   if ((offset % kBlockSize) == 0 && (bufsize % kBlockSize) == 0) {
     const size_t sectors = bufsize / kBlockSize;
     if (!dev->writeSectors(static_cast<Sector_t>(start / kBlockSize), input, sectors)) {
-      if (owner) owner->markIoError();
+      if (owner) owner->markIoError(UsbMassStorageError::Op::Write, lba, offset, bufsize);
       return -1;
     }
   } else {
@@ -105,12 +107,12 @@ int32_t mscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsiz
       const size_t within = static_cast<size_t>(cursor % kBlockSize);
       const size_t count = std::min<size_t>(kBlockSize - within, remaining);
       if (!dev->readSector(sector, gSectorScratch)) {
-        if (owner) owner->markIoError();
+        if (owner) owner->markIoError(UsbMassStorageError::Op::Write, lba, offset, bufsize);
         return -1;
       }
       memcpy(gSectorScratch + within, input, count);
       if (!dev->writeSector(sector, gSectorScratch)) {
-        if (owner) owner->markIoError();
+        if (owner) owner->markIoError(UsbMassStorageError::Op::Write, lba, offset, bufsize);
         return -1;
       }
       input += count;
@@ -126,7 +128,7 @@ int32_t mscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsiz
   // can acknowledge a checked write; deferring that until eject would weaken
   // it.
   if (!dev->syncDevice()) {
-    if (owner) owner->markIoError();
+    if (owner) owner->markIoError(UsbMassStorageError::Op::Write, lba, offset, bufsize);
     return -1;
   }
   if (owner) owner->markAccessed();
@@ -138,7 +140,7 @@ bool mscStartStop(uint8_t /*power_condition*/, bool start, bool load_eject) {
   if (!gAccepting.load() || !gDev || !gOwner) return false;
   if (load_eject && !start) {
     if (!gDev->syncDevice()) {
-      gOwner->markIoError();
+      gOwner->markIoError(UsbMassStorageError::Op::EjectSync, 0, 0, 0);
       return false;
     }
     gAccepting.store(false);
@@ -181,6 +183,7 @@ bool UsbMassStorage::begin(FsBlockDeviceInterface* dev) {
   gOwner = this;
   _state.store(UsbMassStorageState::WaitingForHost);
   _hostSeen.store(false);
+  gLastError = UsbMassStorageError{};
   _active = true;
   gAccepting.store(true);
   return true;
@@ -194,7 +197,7 @@ bool UsbMassStorage::end() {
   // An operation that passed admission has returned before we can take this
   // lock. Queued callbacks see admission closed and never touch the card.
   if (!gDev || !gDev->syncDevice()) {
-    markIoError();
+    markIoError(UsbMassStorageError::Op::EndSync, 0, 0, 0);
     return false;
   }
   _active = false;
@@ -247,6 +250,14 @@ void UsbMassStorage::markAccessed() const {
 }
 
 void UsbMassStorage::markEjected() const { _state.store(UsbMassStorageState::Ejected); }
+
+void UsbMassStorage::markIoError(UsbMassStorageError::Op op, uint32_t lba, uint32_t offset, uint32_t bytes) const {
+  // Keep the first failure: later ones are usually its consequences.
+  if (gLastError.op == UsbMassStorageError::Op::None) gLastError = UsbMassStorageError{op, lba, offset, bytes};
+  markIoError();
+}
+
+UsbMassStorageError UsbMassStorage::lastError() const { return gLastError; }
 
 void UsbMassStorage::markIoError() const {
   gAccepting.store(false);

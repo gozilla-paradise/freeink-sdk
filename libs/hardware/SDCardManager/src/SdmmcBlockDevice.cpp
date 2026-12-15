@@ -168,8 +168,11 @@ bool SdmmcBlockDevice::readSectors(Sector_t sector, uint8_t* dst, size_t ns) {
   while (ns > 0) {
     const size_t count = ns > kMaxTransferSectors ? kMaxTransferSectors : ns;
     const size_t bytes = count * kSectorSize;
-    if (sdmmc_read_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count) != ESP_OK) {
+    const esp_err_t err = sdmmc_read_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count);
+    if (err != ESP_OK) {
       _readError = true;
+      _lastErr = err;
+      _lastErrSector = static_cast<uint32_t>(sector);
       return false;
     }
     memcpy(dst, _dmaBuffer, bytes);
@@ -186,7 +189,12 @@ bool SdmmcBlockDevice::writeSectors(Sector_t sector, const uint8_t* src, size_t 
     const size_t count = ns > kMaxTransferSectors ? kMaxTransferSectors : ns;
     const size_t bytes = count * kSectorSize;
     memcpy(_dmaBuffer, src, bytes);
-    if (sdmmc_write_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count) != ESP_OK) return false;
+    const esp_err_t err = sdmmc_write_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count);
+    if (err != ESP_OK) {
+      _lastErr = err;
+      _lastErrSector = static_cast<uint32_t>(sector);
+      return false;
+    }
     sector += count;
     src += bytes;
     ns -= count;

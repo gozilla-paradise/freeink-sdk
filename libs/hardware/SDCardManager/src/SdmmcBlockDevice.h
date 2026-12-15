@@ -34,6 +34,11 @@ class SdmmcBlockDevice : public FsBlockDeviceInterface {
   void end() override;
   bool hadReadError() const { return _readError; }
   void clearReadError() { _readError = false; }
+  // The esp-idf code of the last failed sector read/write (0 = none yet), and
+  // the first sector of that transfer: diagnostics for a USB-MSC owner, which
+  // otherwise only learns "false".
+  int lastErrorCode() const { return _lastErr; }
+  uint32_t lastErrorSector() const { return _lastErrSector; }
 
   bool isBusy() override { return false; }
   bool readSector(Sector_t sector, uint8_t* dst) override { return readSectors(sector, dst, 1); }
@@ -53,6 +58,8 @@ class SdmmcBlockDevice : public FsBlockDeviceInterface {
   void* _card = nullptr;
   uint8_t* _dmaBuffer = nullptr;
   bool _readError = false;
+  int _lastErr = 0;
+  uint32_t _lastErrSector = 0;
   BeginError _beginError = BeginError::Unknown;
 };
 

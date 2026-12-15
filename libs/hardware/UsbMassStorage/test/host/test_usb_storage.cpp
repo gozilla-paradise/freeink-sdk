@@ -108,8 +108,12 @@ int main() {
   const auto before = card.data;
   const auto beforeReads = card.reads;
   const auto beforeWrites = card.writes;
+  assert(storage.lastError().op == freeink::UsbMassStorageError::Op::None);
   assert(USBMSC::write(3, 500, payload.data(), 13) == -1);
   assert(storage.state() == freeink::UsbMassStorageState::IoError);
+  // The latched request is kept for diagnostics: the first failure wins.
+  assert(storage.lastError().op == freeink::UsbMassStorageError::Op::BadRequest);
+  assert(storage.lastError().lba == 3 && storage.lastError().offset == 500 && storage.lastError().bytes == 13);
   // A bad range intentionally closes admission, including otherwise valid
   // requests that arrive afterwards. Neither path may touch the device.
   assert(USBMSC::write(0, 0, payload.data(), payload.size()) == -1);
@@ -119,9 +123,11 @@ int main() {
   assert(storage.end());
 
   assert(storage.begin(&card));
+  assert(storage.lastError().op == freeink::UsbMassStorageError::Op::None);  // reset by begin()
   card.readOk = false;
   assert(USBMSC::read(0, 0, payload.data(), payload.size()) == -1);
   assert(storage.state() == freeink::UsbMassStorageState::IoError);
+  assert(storage.lastError().op == freeink::UsbMassStorageError::Op::Read);
   const auto failedReads = card.reads;
   card.readOk = true;
   assert(USBMSC::read(0, 0, payload.data(), payload.size()) == -1);
@@ -133,6 +139,8 @@ int main() {
   const auto beforeFailedWrite = card.data;
   assert(USBMSC::write(0, 0, payload.data(), payload.size()) == -1);
   assert(storage.state() == freeink::UsbMassStorageState::IoError);
+  assert(storage.lastError().op == freeink::UsbMassStorageError::Op::Write);
+  assert(storage.lastError().bytes == payload.size());
   const auto failedWrites = card.writes;
   card.writeOk = true;
   assert(USBMSC::write(0, 0, payload.data(), payload.size()) == -1);

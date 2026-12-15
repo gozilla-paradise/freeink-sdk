@@ -125,6 +125,10 @@ class SDCardManager {
   // metadata without dropping the mount; failure leaves the card available.
   bool syncFilesystem();
 #if FREEINK_SD_SDMMC
+  // The esp-idf code and first sector of the last failed block transfer
+  // (0, 0 = none), e.g. to explain a USB-MSC I/O error.
+  int lastBlockErrorCode() const;
+  uint32_t lastBlockErrorSector() const;
   // Stop the card for deep sleep: unmount the volume, stop the SDMMC host, and
   // float the bus pads so their pull-ups stop back-feeding the card's VDD net
   // through sleep. Idempotent; call only after all file users have stopped. A
