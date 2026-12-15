@@ -33,7 +33,12 @@ namespace book {
 //   Gray8         — one byte per pixel (0 = black); full anti-aliasing for
 //                   grayscale pipelines (IT8951's 16 levels, X3's 2-bit
 //                   planes after quantization downstream).
-enum class FrameFormat : uint8_t { Mono1Dithered, Mono1Sharp, Gray8 };
+//   Mono1Gray     — 1bpp plus a second 1bpp plane (FrameTarget::grayPlane,
+//                   set = gray) for panels whose text waveform shows one gray
+//                   (FreeInkDisplay Overlay pages). Gray pixels are black in
+//                   the framebuffer, so it is also a complete B/W page: the
+//                   base + mask encoding the grayscale API takes.
+enum class FrameFormat : uint8_t { Mono1Dithered, Mono1Sharp, Gray8, Mono1Gray };
 
 // Rotation from page-logical coordinates into the panel-native framebuffer.
 // The transforms match FreeInkUI's DisplayTarget (Portrait = 90° CW), so a
@@ -48,6 +53,9 @@ struct FrameTarget {
   int16_t widthBytes;  // bytes per panel row: (width+7)/8 for Mono1*, width for Gray8
   FrameFormat format = FrameFormat::Mono1Dithered;
   FrameRotation rotation = FrameRotation::None;
+  // Mono1Gray only: same size and layout as the framebuffer. The caller clears
+  // it to 0 (no gray) where it clears the framebuffer to white.
+  uint8_t* grayPlane = nullptr;
 };
 
 class PageRenderer {

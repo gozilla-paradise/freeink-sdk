@@ -23,6 +23,12 @@ constexpr uint8_t kInkThreshold = 120;  // Mono1Sharp: coverage above this is in
 constexpr uint8_t kInkSolid = 140;
 constexpr uint8_t kInkFloor = 40;
 
+// Mono1Gray: coverage from kGrayFloor is gray, from kGraySolid black. A lower
+// floor fills in the counters of small Thai vowels; a higher solid level
+// leaves one-pixel stems gray and thin at body sizes.
+constexpr uint8_t kGrayFloor = 64;
+constexpr uint8_t kGraySolid = 152;
+
 // Bayer 4×4 (0..255 domain) — the same matrix DisplayTarget uses for alpha
 // fonts, so SDK chrome and book pages dither identically.
 constexpr uint8_t kBayer4[4][4] = {
@@ -61,8 +67,21 @@ inline bool toPanel(const FrameTarget& t, int32_t x, int32_t y, int32_t& px, int
 inline void setBlack(const FrameTarget& t, int32_t x, int32_t y) {
   int32_t px, py;
   if (!toPanel(t, x, y, px, py)) return;
-  t.framebuffer[py * t.widthBytes + (px >> 3)] &=
-      static_cast<uint8_t>(~(0x80u >> (px & 7)));
+  const int32_t at = py * t.widthBytes + (px >> 3);
+  const uint8_t keep = static_cast<uint8_t>(~(0x80u >> (px & 7)));
+  t.framebuffer[at] &= keep;
+  if (t.format == FrameFormat::Mono1Gray) t.grayPlane[at] &= keep;  // black wins over gray
+}
+
+// Mono1Gray: gray where the page is still white; black ink stays black.
+inline void setGray(const FrameTarget& t, int32_t x, int32_t y) {
+  int32_t px, py;
+  if (!toPanel(t, x, y, px, py)) return;
+  const int32_t at = py * t.widthBytes + (px >> 3);
+  const uint8_t bit = static_cast<uint8_t>(0x80u >> (px & 7));
+  if ((t.framebuffer[at] & bit) == 0) return;
+  t.framebuffer[at] &= static_cast<uint8_t>(~bit);
+  t.grayPlane[at] |= bit;
 }
 
 // Applies one glyph coverage sample (0 = transparent, 255 = full ink).
@@ -80,6 +99,13 @@ inline void inkPixel(const FrameTarget& t, int32_t x, int32_t y, uint8_t coverag
     }
     case FrameFormat::Mono1Sharp:
       if (coverage >= kInkThreshold) setBlack(t, x, y);
+      break;
+    case FrameFormat::Mono1Gray:
+      if (coverage >= kGraySolid) {
+        setBlack(t, x, y);
+      } else if (coverage >= kGrayFloor) {
+        setGray(t, x, y);
+      }
       break;
     case FrameFormat::Mono1Dithered: {
       if (coverage >= kInkSolid) {

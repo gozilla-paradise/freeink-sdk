@@ -239,6 +239,8 @@ void testPageRenderer(const char* fixturesDir, TtfFont& font) {
 
   static uint8_t monoFb[100 * 480];
   static uint8_t grayFb[800 * 480];
+  static uint8_t baseFb[100 * 480];
+  static uint8_t grayPlane[100 * 480];
   struct FirstPageSink : PageSink {
     bool onPage(const Page& page) override {
       // Runs point into layout scratch — render inside the callback.
@@ -248,6 +250,11 @@ void testPageRenderer(const char* fixturesDir, TtfFont& font) {
       std::memset(grayFb, 0xFF, sizeof(grayFb));
       PageRenderer::renderText(page, *fonts, mono);
       PageRenderer::renderText(page, *fonts, gray);
+      FrameTarget mono1Gray{baseFb, 800, 480, 100, FrameFormat::Mono1Gray};
+      mono1Gray.grayPlane = grayPlane;
+      std::memset(baseFb, 0xFF, sizeof(baseFb));
+      std::memset(grayPlane, 0, sizeof(grayPlane));
+      PageRenderer::renderText(page, *fonts, mono1Gray);
       rendered = true;
       return false;  // first page only
     }
@@ -285,6 +292,21 @@ void testPageRenderer(const char* fixturesDir, TtfFont& font) {
   }
   CHECK(black > 1000);
   CHECK(mid > 500);  // edge pixels with partial coverage = anti-aliasing
+
+  // Mono1Gray: every pixel is the Gray8 one cut into white / gray / black,
+  // overlaps included, and gray is black in the B/W base.
+  uint32_t grayPixels = 0;
+  int wrong = 0;
+  for (uint32_t i = 0; i < sizeof(grayFb); ++i) {
+    const uint8_t bit = static_cast<uint8_t>(0x80u >> (i & 7));
+    const bool inked = (baseFb[i >> 3] & bit) == 0;
+    const bool isGray = (grayPlane[i >> 3] & bit) != 0;
+    const int coverage = 255 - grayFb[i];
+    if (inked != (coverage >= 64) || isGray != (coverage >= 64 && coverage < 152)) ++wrong;
+    if (isGray) ++grayPixels;
+  }
+  CHECK_EQ(wrong, 0);
+  CHECK(grayPixels > 500);
 }
 
 }  // namespace
