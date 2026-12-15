@@ -71,6 +71,11 @@ class InputManager {
   static constexpr uint8_t BTN_UP = 4;
   static constexpr uint8_t BTN_DOWN = 5;
   static constexpr uint8_t BTN_POWER = 6;
+  // Async-queue-only pseudo buttons (popPress): the GT911 capacitive Home key.
+  // Its edges are touch-controller events, cleared by the async task's own
+  // update(), so they are queued here instead of being polled.
+  static constexpr uint8_t BTN_HOME_TAP = 7;
+  static constexpr uint8_t BTN_HOME_LONG = 8;
 
   // Pins. POWER_BUTTON_PIN stays constexpr (consumers reference it in
   // pin-config contexts) and is bound to the build's default device; the input

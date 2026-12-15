@@ -352,6 +352,14 @@ void InputManager::asyncPoll() {
     for (const uint8_t b : kButtons) {
       if (wasPressed(b)) xQueueSend(_asyncQueue, &b, 0);
     }
+    if (wasHomeKeyTapped()) {
+      const uint8_t home = BTN_HOME_TAP;
+      xQueueSend(_asyncQueue, &home, 0);
+    }
+    if (wasHomeKeyLongPressed()) {
+      const uint8_t home = BTN_HOME_LONG;
+      xQueueSend(_asyncQueue, &home, 0);
+    }
     float tap[2];
     if (_asyncTapQueue && wasTouchTap(tap[0], tap[1])) {
       xQueueSend(_asyncTapQueue, tap, 0);
