@@ -3,9 +3,24 @@
   "version": "0.1.0",
   "description": "Memory-bounded e-paper UI layout, drawing, and interaction primitives for FreeInk applications.",
   "keywords": "eink, epaper, ui, layout, touch, buttons",
-  "authors": [{"name": "FreeInk SDK Contributors"}],
-  "dependencies": {},
+  "authors": [
+    {
+      "name": "FreeInk SDK Contributors"
+    }
+  ],
+  "dependencies": {
+    "FreeInkThai": "*"
+  },
   "platforms": "*",
   "frameworks": "*",
-  "export": {"exclude": ["test"]}
+  "export": {
+    "exclude": [
+      "test"
+    ]
+  },
+  "build": {
+    "flags": [
+      "-I ../../text/FreeInkThai/include"
+    ]
+  }
 }

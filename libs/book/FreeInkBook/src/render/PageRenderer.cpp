@@ -4,6 +4,7 @@
 
 #include <string.h>
 
+#include "FreeInkThai.h"
 #include "render/ImageRenderer.h"
 
 namespace freeink {
@@ -162,40 +163,175 @@ struct ImageBlit {
 
 }  // namespace
 
+namespace {
+
+// Draws one glyph at (x, baselineY) shifted by its bearings; `clipBelow`
+// drops every row under the baseline (a Thai consonant's tail).
+void drawGlyph(const FrameTarget& target, const GlyphBitmap& glyph, int32_t x, int32_t baselineY,
+               int strikes, bool clipBelow) {
+  for (int s = 0; s < strikes; ++s) {
+    for (uint16_t gy = 0; gy < glyph.height; ++gy) {
+      const int32_t dy = baselineY + glyph.yoff + gy;
+      if (clipBelow && dy >= baselineY) break;
+      const uint8_t* srcRow = glyph.pixels + static_cast<uint32_t>(gy) * glyph.width;
+      for (uint16_t gx = 0; gx < glyph.width; ++gx) {
+        inkPixel(target, x + glyph.xoff + gx + s, dy, srcRow[gx]);
+      }
+    }
+  }
+}
+
+// Synthetic bold (double-strike, +1 px) when the run wants bold but no bold
+// face is registered; advance stays the measured one.
+int strikesFor(uint8_t runFlags, uint8_t faceFlags) {
+  return (runFlags & StyleBold) != 0 && (faceFlags & StyleBold) == 0 ? 2 : 1;
+}
+
+constexpr uint32_t kSaraAm = 0x0E33;
+constexpr uint32_t kNikhahit = 0x0E4D;
+constexpr uint32_t kSaraAa = 0x0E32;
+
+// A Thai base and the marks after it, drawn as one unit so the marks stack
+// (FreeInkThai::placeMarks) instead of colliding: TTF faces here get no GPOS
+// mark positioning, so every mark arrives at its font-default height.
+struct ThaiCluster {
+  uint32_t marks[thai::kMaxClusterMarks];
+  int32_t pens[thai::kMaxClusterMarks];
+  uint8_t count = 0;
+  bool saraAm = false;  // ends in ำ drawn as nikhahit (stacked) + า
+};
+
+// Collects the marks after a Thai base at text[i..). Returns the index past
+// them (i itself when there are none, or nothing needs stacking).
+uint32_t collectThaiCluster(const char* text, uint32_t len, uint32_t i, ThaiCluster& c) {
+  c.count = 0;
+  c.saraAm = false;
+  uint32_t j = i;
+  bool above = false;
+  while (j < len && c.count < thai::kMaxClusterMarks) {
+    uint32_t k = j;
+    const uint32_t m = decodeUtf8(text, len, k);
+    if (thai::isCombining(m)) {
+      c.marks[c.count++] = m;
+      const thai::ThaiClass cls = thai::classify(m);
+      if (cls != thai::ThaiClass::BelowVowel) above = true;
+      j = k;
+      continue;
+    }
+    // Sara am's ring sits where an upper mark goes: split it only when a
+    // mark above would collide with it (น้ำ); a lone ำ draws as designed.
+    if (m == kSaraAm && above && c.count < thai::kMaxClusterMarks) {
+      c.saraAm = true;
+      j = k;
+    }
+    break;
+  }
+  return c.count > 0 ? j : i;
+}
+
+}  // namespace
+
 uint32_t PageRenderer::renderText(const Page& page, FontChain& fonts, const FrameTarget& target,
                                   uint32_t* firstMissingOut) {
   uint32_t missing = 0;
+  auto noteMissing = [&](uint32_t cp) {
+    if (cp != ' ' && cp != 0xA0 && missing++ == 0 && firstMissingOut != nullptr) *firstMissingOut = cp;
+  };
   for (uint16_t r = 0; r < page.runCount; ++r) {
     const PageTextRun& run = page.runs[r];
     int32_t penX = run.x;
     uint32_t i = 0;
     uint32_t prev = 0;
+    ThaiCluster cluster;
     while (i < run.len) {
       const uint32_t cp = decodeUtf8(run.text, run.len, i);
       if (prev != 0) penX += fonts.kerning(prev, cp, run.sizePx, run.styleFlags);
       uint8_t faceFlags = 0;
       RenderFont* font = fonts.fontFor(cp, run.styleFlags, &faceFlags);
       const GlyphBitmap* glyph = font != nullptr ? font->rasterize(cp, run.sizePx) : nullptr;
-      if (glyph == nullptr && cp != ' ' && cp != 0xA0) {
-        if (missing++ == 0 && firstMissingOut != nullptr) *firstMissingOut = cp;
+      if (glyph == nullptr) noteMissing(cp);
+
+      const uint32_t clusterEnd =
+          thai::isThai(cp) && !thai::isCombining(cp) ? collectThaiCluster(run.text, run.len, i, cluster) : i;
+      if (clusterEnd == i || glyph == nullptr) {
+        if (glyph != nullptr) drawGlyph(target, *glyph, penX, run.baselineY, strikesFor(run.styleFlags, faceFlags), false);
+        penX += fonts.advance(cp, run.sizePx, run.styleFlags);
+        prev = cp;
+        continue;
       }
-      if (glyph != nullptr) {
-        // Synthetic bold (double-strike, +1 px) when the run wants bold but
-        // no bold face is registered; advance stays the measured one.
-        const int strikes =
-            (run.styleFlags & StyleBold) != 0 && (faceFlags & StyleBold) == 0 ? 2 : 1;
-        for (int s = 0; s < strikes; ++s) {
-          for (uint16_t gy = 0; gy < glyph->height; ++gy) {
-            const uint8_t* srcRow = glyph->pixels + static_cast<uint32_t>(gy) * glyph->width;
-            const int32_t dy = run.baselineY + glyph->yoff + gy;
-            for (uint16_t gx = 0; gx < glyph->width; ++gx) {
-              inkPixel(target, penX + glyph->xoff + gx + s, dy, srcRow[gx]);
-            }
-          }
-        }
-      }
+
+      // --- Thai cluster: base + marks --------------------------------------
+      const int32_t baseX = penX;
+      const thai::GlyphBox baseBox{static_cast<int16_t>(glyph->xoff), static_cast<int16_t>(glyph->yoff),
+                                   glyph->width, glyph->height};
+      // Pen positions replay layout's measurement (kerning + advance per
+      // codepoint, ำ included as itself), so the run keeps its width.
       penX += fonts.advance(cp, run.sizePx, run.styleFlags);
-      prev = cp;
+      uint32_t last = cp;
+      for (uint8_t m = 0; m < cluster.count; ++m) {
+        penX += fonts.kerning(last, cluster.marks[m], run.sizePx, run.styleFlags);
+        cluster.pens[m] = penX;
+        penX += fonts.advance(cluster.marks[m], run.sizePx, run.styleFlags);
+        last = cluster.marks[m];
+      }
+      int32_t amPen = 0;
+      if (cluster.saraAm) {
+        penX += fonts.kerning(last, kSaraAm, run.sizePx, run.styleFlags);
+        amPen = penX;
+        penX += fonts.advance(kSaraAm, run.sizePx, run.styleFlags);
+        last = kSaraAm;
+      }
+
+      // Marks to place: ำ's ring goes first (on the base, under the tone).
+      uint32_t marks[thai::kMaxClusterMarks + 1];
+      int32_t pens[thai::kMaxClusterMarks + 1];
+      uint8_t n = 0;
+      if (cluster.saraAm) {
+        marks[n] = kNikhahit;
+        pens[n++] = amPen;
+      }
+      for (uint8_t m = 0; m < cluster.count; ++m) {
+        marks[n] = cluster.marks[m];
+        pens[n++] = cluster.pens[m];
+      }
+      thai::GlyphBox boxes[thai::kMaxClusterMarks + 1];
+      for (uint8_t m = 0; m < n; ++m) {
+        RenderFont* mf = fonts.fontFor(marks[m], run.styleFlags);
+        const GlyphBitmap* g = mf != nullptr ? mf->rasterize(marks[m], run.sizePx) : nullptr;
+        boxes[m] = g != nullptr ? thai::GlyphBox{static_cast<int16_t>(pens[m] - baseX + g->xoff),
+                                                 static_cast<int16_t>(g->yoff), g->width, g->height}
+                                : thai::GlyphBox{0, 0, 0, 0};
+      }
+      thai::MarkOffset offsets[thai::kMaxClusterMarks + 1];
+      const thai::ClusterPlacement placement =
+          thai::placeMarks(cp, baseBox, marks, boxes, n, run.sizePx, offsets);
+
+      // Draw: base (glyph pointers are re-fetched — a cache flush while
+      // rasterizing the marks may have moved them), then each mark.
+      glyph = font->rasterize(cp, run.sizePx);
+      if (glyph != nullptr) {
+        drawGlyph(target, *glyph, baseX, run.baselineY, strikesFor(run.styleFlags, faceFlags),
+                  placement.clipBaseTail);
+      }
+      for (uint8_t m = 0; m < n; ++m) {
+        uint8_t mFlags = 0;
+        RenderFont* mf = fonts.fontFor(marks[m], run.styleFlags, &mFlags);
+        const GlyphBitmap* g = mf != nullptr ? mf->rasterize(marks[m], run.sizePx) : nullptr;
+        if (g == nullptr) {
+          noteMissing(marks[m]);
+          continue;
+        }
+        drawGlyph(target, *g, pens[m] + offsets[m].dx, run.baselineY + offsets[m].dy,
+                  strikesFor(run.styleFlags, mFlags), false);
+      }
+      if (cluster.saraAm) {
+        uint8_t aFlags = 0;
+        RenderFont* af = fonts.fontFor(kSaraAa, run.styleFlags, &aFlags);
+        const GlyphBitmap* g = af != nullptr ? af->rasterize(kSaraAa, run.sizePx) : nullptr;
+        if (g != nullptr) drawGlyph(target, *g, amPen, run.baselineY, strikesFor(run.styleFlags, aFlags), false);
+      }
+      prev = last;
+      i = clusterEnd;
     }
     if (run.styleFlags & StyleUnderline) {
       const int32_t y = run.baselineY + (run.sizePx >= 24 ? 3 : 2);

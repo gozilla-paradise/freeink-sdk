@@ -231,6 +231,16 @@ int16_t FontChain::ascent(uint16_t sizePx) {
   return count_ > 0 ? entries_[0].font->ascent(sizePx) : static_cast<int16_t>(sizePx);
 }
 
+int16_t FontChain::lineHeightOf(uint32_t codepoint, uint16_t sizePx) {
+  RasterFont* font = fontFor(codepoint);
+  return font != nullptr ? font->lineHeight(sizePx) : lineHeight(sizePx);
+}
+
+int16_t FontChain::ascentOf(uint32_t codepoint, uint16_t sizePx) {
+  RasterFont* font = fontFor(codepoint);
+  return font != nullptr ? font->ascent(sizePx) : ascent(sizePx);
+}
+
 uint32_t FontChain::ligature(uint32_t left, uint32_t right, uint8_t styleFlags) {
   RasterFont* a = fontFor(left, styleFlags);
   RasterFont* b = fontFor(right, styleFlags);

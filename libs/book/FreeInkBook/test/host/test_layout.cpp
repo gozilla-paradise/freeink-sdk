@@ -10,6 +10,7 @@
 #include <epub/ImageProbe.h>
 #include <render/ImageRenderer.h>
 
+#include "linebreak.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1091,6 +1092,61 @@ void testWidowOrphan() {
   CHECK_EQ(widowViolations, 0);
 }
 
+// The reader's paragraph indent overrides the book's text-indent on body
+// <p> paragraphs: 0 removes it, 200 makes it 2 em; headings are untouched.
+void testParagraphIndentOverride() {
+  OpenedBook opened;
+  CHECK(opened.open("minimal.epub"));
+  FakeFont font;
+  static uint8_t sheetBuf[24 * 1024];
+  Arena sheetArena(sheetBuf, sizeof(sheetBuf));
+  CssStylesheetBuilder builder;
+  CHECK(builder.begin(sheetArena));
+  const char css[] = "p { text-indent: 1.5em } h1 { text-indent: 1em }";
+  builder.addText(css, sizeof(css) - 1);
+  static CssStylesheet sheet;
+  sheet = builder.finish();
+
+  struct XSink : PageSink {
+    bool onPage(const Page& page) override {
+      int16_t lastBaseline = -1;
+      for (uint16_t r = 0; r < page.runCount; ++r) {
+        if (page.runs[r].baselineY == lastBaseline) continue;
+        lastBaseline = page.runs[r].baselineY;
+        if (page.runs[r].sizePx != 16) { ++headingLines; headingX = page.runs[r].x; continue; }
+        if (page.runs[r].x == 24) ++atMargin;
+        else if (page.runs[r].x == 24 + 24) ++at15;
+        else if (page.runs[r].x == 24 + 32) ++at2;
+        else ++other;
+      }
+      return true;
+    }
+    int atMargin = 0, at15 = 0, at2 = 0, other = 0, headingLines = 0;
+    int16_t headingX = 0;
+  };
+  const ZipEntry* entry = opened.book.zip().find("OEBPS/text/ch2.xhtml");
+  XSink sinks[3];
+  const int16_t settings[3] = {-1, 0, 200};
+  for (int k = 0; k < 3; ++k) {
+    LayoutParams params = stickyParams(font);
+    params.stylesheet = &sheet;
+    params.defaultAlign = TextAlign::Left;
+    params.paragraphIndentPct = settings[k];
+    CHECK_EQ(static_cast<int>(ChapterLayout::layout(opened.source, opened.book.zip(), *entry, entry->name, params,
+                                                    opened.scratch, sinks[k], nullptr)),
+             static_cast<int>(BookStatus::Ok));
+    CHECK_EQ(sinks[k].other, 0);
+  }
+  CHECK(sinks[0].at15 > 10);   // the book's 1.5 em
+  CHECK_EQ(sinks[0].at2, 0);
+  CHECK_EQ(sinks[1].at15 + sinks[1].at2, 0);  // none
+  CHECK(sinks[2].at2 > 10);    // 2 em
+  CHECK_EQ(sinks[2].at15, 0);
+  CHECK_EQ(sinks[2].at2, sinks[0].at15);  // same paragraphs, new indent
+  CHECK(sinks[0].headingLines > 0);
+  CHECK_EQ(sinks[2].headingX, sinks[0].headingX);  // headings keep their own
+}
+
 // --- Phase 5: CJK ---------------------------------------------------------------
 
 // Fullwidth CJK advances, halfwidth Latin — the shape real CJK fonts have.
@@ -1661,7 +1717,8 @@ struct CjRunSink : PageSink {
           cp = (cp << 6) | (static_cast<uint8_t>(run.text[i + 1 + k]) & 0x3F);
         }
         i += 1 + extra;
-        rec.width += cp >= 0x1100 ? run.sizePx : run.sizePx / 2;
+        // Thai marks are zero-width (ThaiFakeFont); CJK full, the rest half.
+        if (!freeink::thai::isCombining(cp)) rec.width += cp >= 0x1100 ? run.sizePx : run.sizePx / 2;
       }
       const uint32_t n = run.len < sizeof(rec.text) - 1
                              ? run.len
@@ -1695,6 +1752,192 @@ bool layoutTxt(const char* name, const char* content, const LayoutParams& params
   Arena scratch(scratchBuf, sizeof(scratchBuf));
   return ChapterLayout::layoutPlainText(source, params, scratch, sink, nullptr, nullptr) ==
          BookStatus::Ok;
+}
+
+// Thai: no spaces between words, so UAX #14 alone gives a Thai run no break
+// opportunities. With a WordBreaker, lines end only at dictionary word
+// boundaries, and a forced cut never separates a consonant from its marks.
+class ThaiFakeFont : public BookFont {
+ public:
+  int16_t advance(uint32_t cp, uint16_t sizePx, uint8_t) override {
+    if (freeink::thai::isCombining(cp)) return 0;
+    return static_cast<int16_t>(sizePx / 2);
+  }
+  int16_t lineHeight(uint16_t sizePx) override { return static_cast<int16_t>(sizePx + 4); }
+  int16_t ascent(uint16_t sizePx) override { return static_cast<int16_t>(sizePx); }
+};
+
+uint32_t firstCp(const char* s) {
+  uint32_t i = 0;
+  const uint8_t c = static_cast<uint8_t>(s[0]);
+  if (c < 0x80) return c;
+  uint32_t cp = c >= 0xF0 ? c & 0x07 : c >= 0xE0 ? c & 0x0F : c & 0x1F;
+  const uint32_t n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+  for (i = 1; i < n; ++i) cp = (cp << 6) | (static_cast<uint8_t>(s[i]) & 0x3F);
+  return cp;
+}
+
+uint32_t lastCp(const char* s) {
+  uint32_t n = static_cast<uint32_t>(std::strlen(s));
+  if (n == 0) return 0;
+  uint32_t start = n - 1;
+  while (start > 0 && (static_cast<uint8_t>(s[start]) & 0xC0) == 0x80) --start;
+  return firstCp(s + start);
+}
+
+void testThaiBreaking(const char* dictPath) {
+  static uint8_t dictBuf[256 * 1024];
+  FILE* f = std::fopen(dictPath, "rb");
+  CHECK(f != nullptr);
+  const size_t dn = f != nullptr ? std::fread(dictBuf, 1, sizeof(dictBuf), f) : 0;
+  if (f != nullptr) std::fclose(f);
+  static freeink::thai::ThaiDictionary dict;
+  CHECK(dict.init(dictBuf, static_cast<uint32_t>(dn)));
+  static WordBreaker breaker(dict);
+  CHECK(breaker.ready());
+
+  const char* sentences[] = {
+      "ภาษาไทยเป็นภาษาที่มีวรรณยุกต์", "เด็กๆเล่นฟุตบอลอยู่ในสนามหลังโรงเรียน",
+      "ประภาคารส่องแสงไปทั่วทะเลยามค่ำคืน", "หนังสือเล่มนี้อ่านสนุกมากจนวางไม่ลง",
+      "ผู้ใหญ่บ้านประกาศข่าวผ่านเสียงตามสาย", "ปู่ย่าตายายนั่งคุยกันใต้ต้นมะม่วง"};
+  char text[8192] = "";
+  for (int rep = 0; rep < 3; ++rep) {
+    for (const char* s : sentences) std::strcat(text, s);
+  }
+  const uint32_t textLen = static_cast<uint32_t>(std::strlen(text));
+
+  ThaiFakeFont font;
+  LayoutParams params = stickyParams(font);
+  params.language = "th";
+  params.marginRight = 431;  // a narrow column: many line ends to check
+
+  static char breaks[8192];
+  set_linebreaks_utf8(reinterpret_cast<const utf8_t*>(text), textLen, "th", breaks);
+  breaker.refine(text, textLen, breaks);
+
+  // 1. Without a breaker the whole paragraph is one unbreakable run, so
+  //    lines are cut wherever they fill — mostly inside words.
+  {
+    CjRunSink sink;
+    CHECK(layoutTxt("thai0.txt", text, params, sink));
+    CHECK(sink.count > 4);
+    uint32_t offset = 0;
+    int misses = 0;
+    for (uint32_t i = 0; i + 1 < sink.count; ++i) {
+      offset += static_cast<uint32_t>(std::strlen(sink.runs[i].text));
+      if (breaks[offset - 1] != LINEBREAK_ALLOWBREAK) ++misses;
+    }
+    CHECK(misses > 0);
+  }
+
+  // 2. With the breaker: every line ends at a dictionary word boundary.
+  {
+    params.wordBreaker = &breaker;
+    CjRunSink sink;
+    CHECK(layoutTxt("thai1.txt", text, params, sink));
+    CHECK(sink.count > 4);
+    uint32_t offset = 0;
+    int boundaryMisses = 0;
+    int clusterSplits = 0;
+    int16_t lastY = sink.count > 0 ? sink.runs[0].y : 0;
+    for (uint32_t i = 0; i < sink.count; ++i) {
+      const CjRunSink::Rec& rec = sink.runs[i];
+      if (rec.y != lastY) {
+        // A line ended at `offset`.
+        if (offset == 0 || breaks[offset - 1] != LINEBREAK_ALLOWBREAK) ++boundaryMisses;
+        if (freeink::thai::isCombining(firstCp(rec.text))) ++clusterSplits;
+        lastY = rec.y;
+      }
+      CHECK(std::strncmp(text + offset, rec.text, std::strlen(rec.text)) == 0);
+      offset += static_cast<uint32_t>(std::strlen(rec.text));
+    }
+    CHECK_EQ(offset, textLen);  // nothing lost or duplicated
+    CHECK_EQ(boundaryMisses, 0);
+    CHECK_EQ(clusterSplits, 0);
+    // Leading vowels never end a line.
+    for (uint32_t i = 0; i < sink.count; ++i) {
+      CHECK(freeink::thai::classify(lastCp(sink.runs[i].text)) != freeink::thai::ThaiClass::LeadingVowel);
+    }
+  }
+
+  // 2b. Justified: a line stretches at Thai word boundaries (one run per
+  //     word, ending flush) unless that needs more than a sixth of an em per
+  //     gap — then it stays one unstretched, left-aligned run. Never between.
+  for (const uint16_t size : {static_cast<uint16_t>(16), static_cast<uint16_t>(48)}) {
+    params.wordBreaker = &breaker;
+    params.defaultAlign = TextAlign::Justify;
+    params.baseSizePx = size;
+    params.marginRight = size == 16 ? 431 : 100;  // ~10 word gaps a line either way
+    CjRunSink sink;
+    CHECK(layoutTxt("thai1j.txt", text, params, sink));
+    int lines = 0, flush = 0, ragged = 0, neither = 0;
+    uint32_t i = 0;
+    while (i < sink.count) {
+      uint32_t end = i;
+      int32_t edge = 0;
+      while (end < sink.count && sink.runs[end].y == sink.runs[i].y) {
+        const int32_t e = sink.runs[end].x + sink.runs[end].width;
+        if (e > edge) edge = e;
+        ++end;
+      }
+      const bool last = end == sink.count;
+      if (!last) {
+        ++lines;
+        if (edge == params.pageWidth - params.marginRight && end - i > 1) ++flush;
+        else if (end - i == 1 && sink.runs[i].x == params.marginLeft) ++ragged;
+        else ++neither;
+      }
+      i = end;
+    }
+    CHECK(lines > 4);
+    CHECK(flush > 0);
+    CHECK_EQ(neither, 0);
+    if (size == 16) CHECK(ragged > 0);  // 2 px a gap: long words overflow the cap
+  }
+  params.defaultAlign = TextAlign::Left;
+  params.baseSizePx = 16;
+  params.marginRight = 431;
+
+  // 3. A word longer than the line is cut at a cluster boundary, never
+  //    between a consonant and its marks.
+  {
+    char longWord[4096] = "";
+    for (int i = 0; i < 60; ++i) std::strcat(longWord, "ก้ำ");  // unknown to the dictionary
+    params.wordBreaker = &breaker;
+    CjRunSink sink;
+    CHECK(layoutTxt("thai2.txt", longWord, params, sink));
+    CHECK(sink.count > 1);
+    for (uint32_t i = 0; i < sink.count; ++i) {
+      const uint32_t cp = firstCp(sink.runs[i].text);
+      CHECK_EQ(cp, 0x0E01u);  // every line starts at a ก
+    }
+  }
+
+  // 4. Text without Thai is laid out exactly as before.
+  {
+    const char* latin = "The quick brown fox jumps over the lazy dog, again and again, "
+                        "until the dog finally wakes up and chases it across the meadow.";
+    params.marginRight = 600;
+    params.wordBreaker = nullptr;
+    CjRunSink a;
+    CHECK(layoutTxt("thai3.txt", latin, params, a));
+    params.wordBreaker = &breaker;
+    CjRunSink b;
+    CHECK(layoutTxt("thai4.txt", latin, params, b));
+    CHECK_EQ(a.count, b.count);
+    for (uint32_t i = 0; i < a.count && i < b.count; ++i) {
+      CHECK(std::strcmp(a.runs[i].text, b.runs[i].text) == 0);
+      CHECK_EQ(a.runs[i].x, b.runs[i].x);
+    }
+  }
+
+  // 5. The dictionary is part of the page-cache key.
+  {
+    params.wordBreaker = nullptr;
+    const uint32_t without = layoutGenerationHash(params, 1);
+    params.wordBreaker = &breaker;
+    CHECK(layoutGenerationHash(params, 1) != without);
+  }
 }
 
 // Korean is the spaced CJK script: justification must stretch the word
@@ -1954,6 +2197,7 @@ int main(int argc, char** argv) {
   testHyphenation(hyphenator);
   testKerningAffectsMeasurement();
   testWidowOrphan();
+  testParagraphIndentOverride();
   testImages();
   testProgressiveJpeg();
   testImagePrescanMemory();
@@ -1975,6 +2219,7 @@ int main(int argc, char** argv) {
     CHECK(ru.init(ruBuf, static_cast<uint32_t>(rn)));
     testCyrillicHyphenation(ru);
   }
+  if (argc > 4) testThaiBreaking(argv[4]);
 
   std::printf("%d checks, %d failed\n", checksRun, checksFailed);
   return checksFailed == 0 ? 0 : 1;

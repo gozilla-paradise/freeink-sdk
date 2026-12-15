@@ -2,6 +2,7 @@
 
 #include "epub/PackageParsers.h"
 
+#include <ctype.h>
 #include <string.h>
 
 #include "epub/XmlSax.h"
@@ -172,6 +173,15 @@ class PackageHandler : public XmlHandler {
       ++inMetadata_;
     } else if (localIs(name, "manifest")) {
       ++inManifest_;
+    } else if (localIs(name, "guide")) {
+      ++inGuide_;
+    } else if (inGuide_ > 0 && localIs(name, "reference") && mode_ == Mode::Fill && guideCoverHref == nullptr) {
+      // EPUB 2 guide: <reference type="cover" href="..."/> (a cover fallback).
+      const char* type = attrLocal(atts, "type");
+      const char* href = attrLocal(atts, "href");
+      if (type != nullptr && href != nullptr && strcmp(type, "cover") == 0) {
+        guideCoverHref = resolveHref(arena_, opfDir_, href, nullptr);
+      }
     } else if (localIs(name, "spine")) {
       ++inSpine_;
       if (mode_ == Mode::Count && tocId == nullptr) {
@@ -230,6 +240,8 @@ class PackageHandler : public XmlHandler {
       if (inMetadata_ > 0) --inMetadata_;
     } else if (localIs(name, "manifest")) {
       if (inManifest_ > 0) --inManifest_;
+    } else if (localIs(name, "guide")) {
+      if (inGuide_ > 0) --inGuide_;
     } else if (localIs(name, "spine")) {
       if (inSpine_ > 0) --inSpine_;
     } else if (capture_.active && mode_ == Mode::Count) {
@@ -273,6 +285,7 @@ class PackageHandler : public XmlHandler {
 
   bool outOfMemory = false;
   uint32_t coverIdHash = 0;  // from <meta name="cover">, 0 = none
+  const char* guideCoverHref = nullptr;  // from <guide><reference type="cover">
 
  private:
   enum class MetaField { None, Title, Author, Language, Identifier };
@@ -283,9 +296,27 @@ class PackageHandler : public XmlHandler {
   int inMetadata_ = 0;
   int inManifest_ = 0;
   int inSpine_ = 0;
+  int inGuide_ = 0;
   TextCapture capture_;
   MetaField captureKind_ = MetaField::None;
 };
+
+}  // namespace
+
+namespace {
+
+bool isImageType(const char* mediaType) { return mediaType != nullptr && strncmp(mediaType, "image/", 6) == 0; }
+
+bool containsNoCase(const char* haystack, const char* needle) {
+  if (haystack == nullptr) return false;
+  const size_t n = strlen(needle);
+  for (const char* h = haystack; *h; ++h) {
+    size_t k = 0;
+    while (k < n && h[k] && tolower(static_cast<unsigned char>(h[k])) == needle[k]) ++k;
+    if (k == n) return true;
+  }
+  return false;
+}
 
 }  // namespace
 
@@ -321,6 +352,31 @@ BookStatus parsePackage(BookSource& source, const ZipEntry& entry, const char* o
   if (filler.coverIdHash != 0) {
     for (size_t i = 0; i < counter.manifestCount; ++i) {
       if (manifest[i].idHash == filler.coverIdHash) {
+        manifest[i].isCoverImage = true;
+        break;
+      }
+    }
+  }
+
+  // Books that declare no cover either way still often have one: fall back
+  // to a guide cover reference that names an image, then to an image whose
+  // id or file name says "cover" (what Calibre and Sigil produce).
+  bool haveCover = false;
+  for (size_t i = 0; i < filler.manifestUsed && !haveCover; ++i) haveCover = manifest[i].isCoverImage;
+  if (!haveCover && filler.guideCoverHref != nullptr) {
+    for (size_t i = 0; i < filler.manifestUsed; ++i) {
+      if (isImageType(manifest[i].mediaType) && strcmp(manifest[i].href, filler.guideCoverHref) == 0) {
+        manifest[i].isCoverImage = haveCover = true;
+        break;
+      }
+    }
+  }
+  if (!haveCover) {
+    for (size_t i = 0; i < filler.manifestUsed; ++i) {
+      if (!isImageType(manifest[i].mediaType)) continue;
+      const char* slash = strrchr(manifest[i].href, '/');
+      const char* file = slash != nullptr ? slash + 1 : manifest[i].href;
+      if (containsNoCase(manifest[i].id, "cover") || containsNoCase(file, "cover")) {
         manifest[i].isCoverImage = true;
         break;
       }

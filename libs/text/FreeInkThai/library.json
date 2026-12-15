@@ -1,0 +1,20 @@
+{
+  "name": "FreeInkThai",
+  "version": "0.1.0",
+  "description": "Thai text support for FreeInk: character classes, cluster rules, dictionary word segmentation and mark placement. Freestanding C++17, no heap.",
+  "keywords": "thai, segmentation, line breaking, typography",
+  "authors": [
+    {
+      "name": "FreeInk SDK Contributors"
+    }
+  ],
+  "platforms": "*",
+  "frameworks": "*",
+  "export": {
+    "exclude": [
+      "test",
+      "data",
+      "tools"
+    ]
+  }
+}

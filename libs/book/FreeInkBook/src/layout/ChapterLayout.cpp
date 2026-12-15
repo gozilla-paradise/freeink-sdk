@@ -99,6 +99,17 @@ struct ProbedImage {
 // LineRec flags.
 constexpr uint8_t kLineLast = 1u << 0;    // paragraph-final or hard break — never justify
 constexpr uint8_t kLineHyphen = 1u << 1;  // render a hyphen after the last run
+constexpr uint8_t kLineThai = 1u << 2;    // stretches at Thai word gaps (capped)
+
+constexpr uint32_t kThaiProbe = 0x0E01;  // ก — any Thai letter names the Thai face
+
+// Thai is U+0E00..0E7F: UTF-8 lead byte 0xE0, then 0xB8 or 0xB9.
+bool containsThai(const char* text, uint32_t len) {
+  for (uint32_t b = 0; b + 1 < len; ++b) {
+    if (static_cast<uint8_t>(text[b]) == 0xE0 && (static_cast<uint8_t>(text[b + 1]) & 0xFE) == 0xB8) return true;
+  }
+  return false;
+}
 
 const char* localName(const char* qname) {
   const char* colon = strrchr(qname, ':');
@@ -917,7 +928,8 @@ class LayoutEngine : public XmlHandler {
     uint32_t end;
     int32_t naturalWidth;  // includes the hyphen when kLineHyphen is set
     uint16_t spaceCount;   // adjustable spaces (Latin justification)
-    uint16_t cjkGaps;      // CJ boundaries (inter-character justification)
+    uint16_t cjkGaps;      // CJ boundaries (inter-character justification) and
+                           // Thai word boundaries — both stretch like spaces
     uint16_t hangulGaps;   // Hangul boundaries — stretch only on space-less lines
     uint8_t flags;
   };
@@ -1046,6 +1058,12 @@ class LayoutEngine : public XmlHandler {
     para_.align = state.align;
     para_.indentPx = blockIndentFor(local, params_.baseSizePx);
     para_.textIndentPct = state.textIndentPct;
+    // The reader's indent setting overrides the book's for body paragraphs;
+    // headings, centred and right-aligned blocks keep their own.
+    if (params_.paragraphIndentPct >= 0 && local != nullptr && strcmp(local, "p") == 0 &&
+        (para_.align == TextAlign::Left || para_.align == TextAlign::Justify)) {
+      para_.textIndentPct = params_.paragraphIndentPct;
+    }
     para_.spaceBeforePct = decl.marginTopPct >= 0 ? static_cast<uint16_t>(decl.marginTopPct) : 0;
     para_.spaceAfterPct =
         decl.marginBottomPct >= 0 ? static_cast<uint16_t>(decl.marginBottomPct) : 0;
@@ -1073,8 +1091,26 @@ class LayoutEngine : public XmlHandler {
   }
 
   int16_t lineHeightFor(uint16_t sizePx) const {
-    const int32_t h = static_cast<int32_t>(params_.font->lineHeight(sizePx)) * params_.lineSpacingPct / 100;
+    int32_t h = params_.font->lineHeight(sizePx);
+    // Thai stacks marks above and below its letters: a Thai paragraph gets
+    // the Thai face's own (taller) line box when the primary font lacks Thai.
+    if (paraThai_) {
+      const int32_t thai = params_.font->lineHeightOf(kThaiProbe, sizePx);
+      if (thai > h) h = thai;
+    }
+    h = h * params_.lineSpacingPct / 100;
     return static_cast<int16_t>(h < 1 ? 1 : h);  // callers divide by it and advance the page with it
+  }
+
+  // Line top to baseline: the primary face's, or the Thai face's in a Thai
+  // paragraph when that is taller (room for stacked upper marks).
+  int16_t ascentFor(uint16_t sizePx) const {
+    int16_t a = params_.font->ascent(sizePx);
+    if (paraThai_) {
+      const int16_t thai = params_.font->ascentOf(kThaiProbe, sizePx);
+      if (thai > a) a = thai;
+    }
+    return a;
   }
 
   uint16_t sizePxForPct(uint16_t sizePct) const {
@@ -1298,6 +1334,24 @@ class LayoutEngine : public XmlHandler {
     return 0;
   }
 
+  // The last position at or before `at` where a forced cut keeps clusters
+  // whole (a Thai consonant with its marks, a base with its diacritics).
+  // Falls back to `at` when the line holds a single cluster.
+  uint32_t clusterCutBefore(uint32_t lineStart, uint32_t at) const {
+    uint32_t pos = at;
+    while (pos > lineStart) {
+      uint32_t prevStart = pos - 1;
+      while (prevStart > lineStart && (static_cast<uint8_t>(parText_[prevStart]) & 0xC0) == 0x80) --prevStart;
+      uint32_t k = prevStart;
+      const uint32_t prev = decodeUtf8(parText_, parLen_, k);
+      k = pos;
+      const uint32_t cp = decodeUtf8(parText_, parLen_, k);
+      if (WordBreaker::canCut(prev, cp)) return pos;
+      pos = prevStart;
+    }
+    return at;
+  }
+
   void measureParagraphLines() {
     lineCount_ = 0;
     set_linebreaks_utf8(reinterpret_cast<const utf8_t*>(parText_), parLen_, params_.language,
@@ -1306,6 +1360,8 @@ class LayoutEngine : public XmlHandler {
     paraRtl_ = computeBidiLevels(parText_, parLen_, levels_, &hasArabic);
     if (hasArabic) shapeArabic(parText_, parLen_, levels_, params_.font);
     if (params_.focusReading) markFocusWords(parText_, parLen_, levels_);
+    // Thai: word boundaries from the dictionary (UAX #14 gives a Thai run none).
+    if (params_.wordBreaker != nullptr) params_.wordBreaker->refine(parText_, parLen_, breaks_);
 
     // "ko-keep-all": word-unit breaking (CSS word-break: keep-all). UAX #14
     // allows breaks between Hangul syllables; this style demotes them so
@@ -1369,6 +1425,7 @@ class LayoutEngine : public XmlHandler {
           if (lastBreakShy_) flags = kLineHyphen;
         } else {
           breakEnd = charStart;  // force mid-word, no opportunity at all
+          if (params_.wordBreaker != nullptr) breakEnd = clusterCutBefore(lineStart, charStart);
         }
         recordLine(lineStart, breakEnd, flags);
         lineStart = breakEnd;
@@ -1404,6 +1461,13 @@ class LayoutEngine : public XmlHandler {
     if (lineCount_ > 0) lines_[lineCount_ - 1].flags |= kLineLast;
   }
 
+  // A Thai word boundary inside a line (the word breaker's ALLOWBREAK
+  // between two Thai letters): a justification gap, as spaces are.
+  bool thaiGapAt(uint32_t prevCp, uint32_t cp, uint32_t charStart) const {
+    return params_.wordBreaker != nullptr && prevCp != 0 && charStart > 0 &&
+           thai::isThai(prevCp) && thai::isThai(cp) && breaks_[charStart - 1] == LINEBREAK_ALLOWBREAK;
+  }
+
   void recordLine(uint32_t start, uint32_t end, uint8_t flags) {
     while (end > start && (parText_[end - 1] == ' ' || parText_[end - 1] == '\n')) --end;
     LineRec& rec = lines_[lineCount_++];
@@ -1416,8 +1480,12 @@ class LayoutEngine : public XmlHandler {
     uint32_t prev = 0;
     uint32_t i = start;
     while (i < end) {
+      const uint32_t charStart = i;
       const uint32_t cp = decodeUtf8(parText_, end, i);
-      if (cp == ' ') {
+      if (thaiGapAt(prev, cp, charStart)) {
+        ++rec.cjkGaps;
+        rec.flags |= kLineThai;
+      } else if (cp == ' ') {
         ++rec.spaceCount;
       } else if (prev != 0 && isCjk(prev) && isCjk(cp) &&
                  cjkCompression(prev, cp, 2) == 0) {  // compressed pairs don't stretch
@@ -1441,6 +1509,7 @@ class LayoutEngine : public XmlHandler {
       return;
     }
     const uint16_t sizePx = paragraphSizePx();
+    paraThai_ = containsThai(parText_, parLen_);
     // One line height for the whole paragraph, from the paragraph font size.
     // Inline spans render at their own size on this shared grid — larger
     // spans do NOT inflate their line box (CrossPoint parity: pages keep a
@@ -1488,6 +1557,7 @@ class LayoutEngine : public XmlHandler {
                                   params_.paragraphSpacingPct / 10000));
     parCharBase_ += countChars(parText_, parLen_);
     parLen_ = 0;
+    paraThai_ = false;
     spanCount_ = 0;
     pendingMarginRootPct_ = 0;
     pendingSpace_ = false;
@@ -1531,8 +1601,14 @@ class LayoutEngine : public XmlHandler {
     const bool hangulStretch = rec.spaceCount == 0;
     const uint32_t gaps = static_cast<uint32_t>(rec.spaceCount) + rec.cjkGaps +
                           (hangulStretch ? rec.hangulGaps : 0);
+    // Thai words have no space between them: a stretch much wider than a
+    // hair reads as a word break that isn't there, so past a sixth of an em
+    // per gap the line stays ragged instead.
+    const int32_t thaiCap = sizePx / 6 > 1 ? sizePx / 6 : 1;
+    const bool thaiOverStretched =
+        (rec.flags & kLineThai) != 0 && leftover > static_cast<int32_t>(gaps) * thaiCap;
     const bool justify = para_.align == TextAlign::Justify && !(rec.flags & kLineLast) &&
-                         gaps > 0 && leftover > 0;
+                         gaps > 0 && leftover > 0 && !thaiOverStretched;
     // RTL paragraphs mirror the alignment semantics: default/Left reads as
     // the start edge, which is the RIGHT edge for a Hebrew paragraph.
     TextAlign align = para_.align;
@@ -1550,7 +1626,7 @@ class LayoutEngine : public XmlHandler {
     const int32_t perGap = justify ? leftover / static_cast<int32_t>(gaps) : 0;
     int32_t gapRemainder = justify ? leftover % static_cast<int32_t>(gaps) : 0;
 
-    int16_t baselineY = static_cast<int16_t>(pageY_ + params_.font->ascent(sizePx));
+    int16_t baselineY = static_cast<int16_t>(pageY_ + ascentFor(sizePx));
 
     // --- collect segments in LOGICAL order -----------------------------------
     Seg segs[64];
@@ -1597,9 +1673,10 @@ class LayoutEngine : public XmlHandler {
           continue;
         }
         const bool compGap = linePrev != 0 && cjkCompression(linePrev, cp, 2) != 0;
-        const bool cjkGap = linePrev != 0 && !compGap && justify && isCjk(linePrev) &&
-                            isCjk(cp) &&
-                            (hangulStretch || !(isHangul(linePrev) && isHangul(cp)));
+        const bool cjkGap = (linePrev != 0 && !compGap && justify && isCjk(linePrev) &&
+                             isCjk(cp) &&
+                             (hangulStretch || !(isHangul(linePrev) && isHangul(cp)))) ||
+                            (justify && thaiGapAt(linePrev, cp, charStart));
         const bool mixGap = linePrev != 0 && crossesScripts(linePrev, cp);
         if (span != segSpan || level != segLevel || extra != segExtra || cjkGap || mixGap ||
             compGap) {
@@ -1705,13 +1782,13 @@ class LayoutEngine : public XmlHandler {
     if (runCount_ >= kMaxRunsPerPage) {
       emitPage();
       if (stopParse) return false;
-      baselineY = static_cast<int16_t>(pageY_ + params_.font->ascent(sizePx));
+      baselineY = static_cast<int16_t>(pageY_ + ascentFor(sizePx));
     }
     char* copy = static_cast<char*>(pageArena_.alloc(copyLen, 1));
     if (copy == nullptr) {
       emitPage();
       if (stopParse) return false;
-      baselineY = static_cast<int16_t>(pageY_ + params_.font->ascent(sizePx));
+      baselineY = static_cast<int16_t>(pageY_ + ascentFor(sizePx));
       copy = static_cast<char*>(pageArena_.alloc(copyLen, 1));
       if (copy == nullptr) {
         failed_ = true;
@@ -1789,6 +1866,7 @@ class LayoutEngine : public XmlHandler {
   PageTextRun* runs_ = nullptr;
   PageImage* images_ = nullptr;
   LineRec* lines_ = nullptr;
+  bool paraThai_ = false;  // the paragraph being placed contains Thai
   Arena pageArena_;
 
   uint32_t parLen_ = 0;

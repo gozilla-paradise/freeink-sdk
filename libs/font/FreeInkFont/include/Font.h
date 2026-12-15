@@ -50,6 +50,19 @@ class Font {
   // Distance from line top to baseline, in pixels.
   virtual int16_t ascent(uint16_t sizePx) = 0;
 
+  // Line height and ascent of the face that draws `codepoint` — differs from
+  // lineHeight()/ascent() only in a fallback chain. Layout uses it to give
+  // lines of a script with taller stacking (Thai) room in a primary font
+  // that lacks the script.
+  virtual int16_t lineHeightOf(uint32_t codepoint, uint16_t sizePx) {
+    (void)codepoint;
+    return lineHeight(sizePx);
+  }
+  virtual int16_t ascentOf(uint32_t codepoint, uint16_t sizePx) {
+    (void)codepoint;
+    return ascent(sizePx);
+  }
+
   // Ligature substitution: the single codepoint that replaces the pair
   // (left, right) — e.g. 'f'+'i' → U+FB01 — or 0 when none applies. Pairs
   // chain (U+FB00+'i' → U+FB03). Layout applies this during measurement AND

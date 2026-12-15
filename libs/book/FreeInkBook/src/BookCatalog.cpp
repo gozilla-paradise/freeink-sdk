@@ -3,8 +3,10 @@
 
 #include "BookCatalog.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <new>
 
@@ -26,7 +28,7 @@ namespace {
 // v2: added the stored stylesheet section (compacted CssRule array), so open()
 // never re-parses CSS from the container. Existing v1 catalog.fibc files read
 // as Stale and rebuild.
-constexpr uint32_t kCatalogVersion = 2;
+constexpr uint32_t kCatalogVersion = 3;  // 3: cover fallbacks (guide, "cover" file name)
 constexpr uint32_t kMagic = 0x43424946u;  // 'F''I''B''C' little-endian
 constexpr uint32_t kNoOffset = 0xFFFFFFFFu;
 constexpr uint16_t kNoSpine16 = 0xFFFFu;
@@ -466,6 +468,8 @@ class OpfFillHandler : public XmlHandler {
       onItem(atts);
     } else if (inSpine_ > 0 && localIs(name, "itemref")) {
       onItemref(atts);
+    } else if (localIs(name, "reference")) {
+      onGuideReference(atts);
     }
   }
 
@@ -492,6 +496,10 @@ class OpfFillHandler : public XmlHandler {
   uint16_t cssEntryIdx[kMaxCss];
   size_t cssUsed = 0;
   uint32_t coverEntryIdx = kNoEntry32;  // properties="cover-image"
+  // Fallbacks for books that declare no cover: a guide cover reference that
+  // names an image, then the first image whose id or file name says "cover".
+  uint32_t guideCoverIdx = kNoEntry32;
+  uint32_t namedCoverIdx = kNoEntry32;
   int navManifestIdx = -1;
   int ncxManifestIdx = -1;
   char* tocDocHref = nullptr;  // caller buffer, kMaxPath -- href of nav/NCX doc
@@ -539,11 +547,54 @@ class OpfFillHandler : public XmlHandler {
     if (hasToken(properties, "cover-image") && coverEntryIdx == kNoEntry32 && row >= 0) {
       coverEntryIdx = static_cast<uint32_t>(row);
     }
+    if (namedCoverIdx == kNoEntry32 && row >= 0 && mediaType != nullptr &&
+        strncmp(mediaType, "image/", 6) == 0) {
+      const char* slash = strrchr(resolved, '/');
+      if (containsCover(id) || containsCover(slash != nullptr ? slash + 1 : resolved)) {
+        namedCoverIdx = static_cast<uint32_t>(row);
+      }
+    }
     if (mediaType != nullptr && strcmp(mediaType, "text/css") == 0 && row >= 0 &&
         cssUsed < kMaxCss) {
       cssEntryIdx[cssUsed++] = static_cast<uint16_t>(row);
     }
     strArena_.release(marked);
+  }
+
+  // <guide><reference type="cover" href="..."/>: used only when it names an
+  // image directly (a cover XHTML page would need parsing).
+  void onGuideReference(const char** atts) {
+    if (guideCoverIdx != kNoEntry32) return;
+    const char* type = attrLocal(atts, "type");
+    const char* href = attrLocal(atts, "href");
+    if (type == nullptr || href == nullptr || strcmp(type, "cover") != 0) return;
+    const size_t marked = strArena_.mark();
+    const char* resolved = resolveHref(strArena_, opfDir_, href, nullptr);
+    if (resolved != nullptr && isImagePath(resolved)) {
+      const int row = findBuildEntry(entries_, entryCount_, ZipCatalog::hashPath(resolved));
+      if (row >= 0) guideCoverIdx = static_cast<uint32_t>(row);
+    }
+    strArena_.release(marked);
+  }
+
+  static bool containsCover(const char* s) {
+    if (s == nullptr) return false;
+    for (const char* p = s; *p; ++p) {
+      const char* n = "cover";
+      const char* q = p;
+      while (*n && *q && tolower(static_cast<unsigned char>(*q)) == *n) {
+        ++q;
+        ++n;
+      }
+      if (*n == '\0') return true;
+    }
+    return false;
+  }
+
+  static bool isImagePath(const char* path) {
+    const char* dot = strrchr(path, '.');
+    if (dot == nullptr) return false;
+    return strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0 || strcasecmp(dot, ".png") == 0;
   }
 
   void onItemref(const char** atts) {
@@ -932,6 +983,8 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
         }
       }
     }
+    if (coverEntryIdx == kNoEntry32) coverEntryIdx = filler->guideCoverIdx;
+    if (coverEntryIdx == kNoEntry32) coverEntryIdx = filler->namedCoverIdx;
     scratch.release(marked);
     namePoolSize = writer.offset() - namePoolOff;
   }

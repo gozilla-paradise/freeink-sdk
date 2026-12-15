@@ -24,6 +24,7 @@
 #include "epub/XmlSax.h"
 #include "epub/ZipCatalog.h"
 #include "text/Hyphenator.h"
+#include "text/WordBreaker.h"
 
 namespace freeink {
 namespace book {
@@ -49,6 +50,10 @@ struct LayoutParams {
   bool focusReading = false;                     // bold each word's first ~45% (fixation aid)
   const CssStylesheet* stylesheet = nullptr;     // book CSS (optional)
   const Hyphenator* hyphenator = nullptr;        // soft hyphenation (optional)
+  WordBreaker* wordBreaker = nullptr;            // Thai dictionary word breaks (optional)
+  // First-line indent of body paragraphs (<p>, left-aligned or justified), in
+  // % of the font size; -1 keeps whatever the book's CSS says.
+  int16_t paragraphIndentPct = -1;
 };
 
 // One horizontal run of same-styled text. `text` points into layout scratch

@@ -446,6 +446,8 @@ class DisplayTarget final : public DrawTarget {
     if (RuntimeGlyphSource* source = sourceFor(f, size)) {
       const int16_t adv = source->advance(cp, size);
       if (adv > 0) return adv;
+      // Combining marks are zero-width (drawn over their base), not missing.
+      if (thai::isCombining(cp) || (cp >= 0x0300 && cp <= 0x036F)) return 0;
     }
     return missingGlyphAdvance(f);
   }
@@ -502,21 +504,18 @@ class DisplayTarget final : public DrawTarget {
       if (g) { drawGlyph(f, *g, penX, baseline, ink, inkColor); penX = static_cast<int16_t>(penX + g->xAdvance); }
       else if (uint16_t size; RuntimeGlyphSource* source = sourceFor(f, size)) {
         RuntimeGlyphSource::Glyph rg;
+        const Color color = (inkColor == Color::Black || inkColor == Color::White)
+                                ? (ink ? Color::Black : Color::White)
+                                : inkColor;
         if (source->glyph(cp, size, &rg)) {
-          const Color color = (inkColor == Color::Black || inkColor == Color::White)
-                            ? (ink ? Color::Black : Color::White)
-                            : inkColor;
-           for (uint16_t gy = 0; gy < rg.height; ++gy) {
-             const uint8_t* row = rg.coverage + static_cast<uint32_t>(gy) * rg.width;
-             for (uint16_t gx = 0; gx < rg.width; ++gx) {
-               const uint8_t a = row[gx];
-               if (a == 0) continue;
-               const int16_t px = static_cast<int16_t>(penX + rg.xoff + gx);
-               const int16_t py = static_cast<int16_t>(baseline + rg.yoff + gy);
-               if (a >= 240 || (a >> 4) > bayerAt(px, py)) plot(px, py, color);
-             }
-           }
+          if (thai::isThai(cp) && !thai::isCombining(cp)) {
+            s = drawThaiCluster(*source, size, cp, s, penX, baseline, color);
+            continue;
+          }
+          drawRuntimeGlyph(rg, penX, baseline, color, false);
           penX = static_cast<int16_t>(penX + rg.advance);
+        } else if (thai::isCombining(cp) || (cp >= 0x0300 && cp <= 0x036F)) {
+          // a mark the source lacks: nothing to draw, zero width
         } else {
           drawMissingGlyph(f, penX, baseline, ink);
           penX = static_cast<int16_t>(penX + runAdvance(f, cp));
@@ -527,6 +526,82 @@ class DisplayTarget final : public DrawTarget {
         penX = static_cast<int16_t>(penX + runAdvance(f, cp));
       }
     }
+  }
+
+  void drawRuntimeGlyph(const RuntimeGlyphSource::Glyph& rg, const int16_t penX, const int16_t baseline,
+                        const Color color, const bool clipBelow) {
+    for (uint16_t gy = 0; gy < rg.height; ++gy) {
+      const int16_t py = static_cast<int16_t>(baseline + rg.yoff + gy);
+      if (clipBelow && py >= baseline) break;
+      const uint8_t* row = rg.coverage + static_cast<uint32_t>(gy) * rg.width;
+      for (uint16_t gx = 0; gx < rg.width; ++gx) {
+        const uint8_t a = row[gx];
+        if (a == 0) continue;
+        const int16_t px = static_cast<int16_t>(penX + rg.xoff + gx);
+        if (a >= 240 || (a >> 4) > bayerAt(px, py)) plot(px, py, color);
+      }
+    }
+  }
+
+  // A Thai base from a runtime source plus the marks after it, stacked with
+  // FreeInkThai::placeMarks (fallback TTFs get no GPOS mark positioning).
+  // Advances match runAdvance() codepoint by codepoint. Returns the text
+  // position after the cluster.
+  const char* drawThaiCluster(RuntimeGlyphSource& src, const uint16_t size, const uint32_t base, const char* s,
+                              int16_t& penX, const int16_t baseline, const Color color) {
+    constexpr uint32_t kSaraAm = 0x0E33;
+    uint32_t marks[thai::kMaxClusterMarks + 1];
+    int16_t pens[thai::kMaxClusterMarks + 1];
+    uint8_t n = 1;  // slot 0: sara am's ring, when split
+    bool above = false;
+    bool saraAm = false;
+    const int16_t baseX = penX;
+    penX = static_cast<int16_t>(penX + src.advance(base, size));
+    while (*s && n <= thai::kMaxClusterMarks) {
+      uint32_t m;
+      const char* next = s + decodeUtf8(s, m);
+      if (thai::isCombining(m)) {
+        marks[n] = m;
+        pens[n++] = penX;
+        penX = static_cast<int16_t>(penX + src.advance(m, size));
+        if (thai::classify(m) != thai::ThaiClass::BelowVowel) above = true;
+        s = next;
+        continue;
+      }
+      if (m == kSaraAm && above) {
+        marks[0] = 0x0E4D;  // nikhahit, stacked under the tone
+        pens[0] = penX;
+        saraAm = true;
+        penX = static_cast<int16_t>(penX + src.advance(kSaraAm, size));
+        s = next;
+      }
+      break;
+    }
+    const uint32_t* list = saraAm ? marks : marks + 1;
+    const int16_t* listPens = saraAm ? pens : pens + 1;
+    const uint8_t count = static_cast<uint8_t>(saraAm ? n : n - 1);
+
+    RuntimeGlyphSource::Glyph g;
+    thai::GlyphBox baseBox{0, 0, 0, 0};
+    if (src.glyph(base, size, &g)) baseBox = {g.xoff, g.yoff, g.width, g.height};
+    thai::GlyphBox boxes[thai::kMaxClusterMarks + 1];
+    for (uint8_t i = 0; i < count; ++i) {
+      boxes[i] = src.glyph(list[i], size, &g)
+                     ? thai::GlyphBox{static_cast<int16_t>(listPens[i] - baseX + g.xoff), g.yoff, g.width, g.height}
+                     : thai::GlyphBox{0, 0, 0, 0};
+    }
+    thai::MarkOffset offsets[thai::kMaxClusterMarks + 1];
+    const thai::ClusterPlacement placement = thai::placeMarks(base, baseBox, list, boxes, count, size, offsets);
+    // Glyphs are fetched again to draw: the source may reuse its buffer.
+    if (src.glyph(base, size, &g)) drawRuntimeGlyph(g, baseX, baseline, color, placement.clipBaseTail);
+    for (uint8_t i = 0; i < count; ++i) {
+      if (src.glyph(list[i], size, &g)) {
+        drawRuntimeGlyph(g, static_cast<int16_t>(listPens[i] + offsets[i].dx),
+                         static_cast<int16_t>(baseline + offsets[i].dy), color, false);
+      }
+    }
+    if (saraAm && src.glyph(0x0E32, size, &g)) drawRuntimeGlyph(g, pens[0], baseline, color, false);
+    return s;
   }
 
   static int abs(const int v) { return v < 0 ? -v : v; }

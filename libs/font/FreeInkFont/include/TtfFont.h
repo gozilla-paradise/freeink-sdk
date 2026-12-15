@@ -126,6 +126,8 @@ class FontChain : public Font {
   int16_t advance(uint32_t codepoint, uint16_t sizePx, uint8_t styleFlags) override;
   int16_t lineHeight(uint16_t sizePx) override;
   int16_t ascent(uint16_t sizePx) override;
+  int16_t lineHeightOf(uint32_t codepoint, uint16_t sizePx) override;
+  int16_t ascentOf(uint32_t codepoint, uint16_t sizePx) override;
   int16_t kerning(uint32_t left, uint32_t right, uint16_t sizePx,
                   uint8_t styleFlags) override;
 

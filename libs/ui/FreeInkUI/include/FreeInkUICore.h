@@ -16,6 +16,8 @@
 
 #include <atomic>
 
+#include "FreeInkThai.h"
+
 namespace freeink {
 namespace ui {
 
@@ -748,6 +750,31 @@ public:
 // UTF-8 horizontal ellipsis, appended to truncated lines.
 static constexpr const char *TEXT_ELLIPSIS = "\xE2\x80\xA6";
 
+// True when text may be cut at byte `pos` of `s` without splitting a
+// cluster (a base from its combining marks, a Thai leading vowel from its
+// consonant). `pos` must be a codepoint boundary.
+inline bool clusterCutAt(const char *s, const uint16_t pos) {
+  if (pos == 0 || s[pos] == '\0')
+    return true;
+  const auto decodeAt = [](const char *p) -> uint32_t {
+    const uint8_t c = static_cast<uint8_t>(p[0]);
+    if (c < 0x80) return c;
+    const int n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+    uint32_t cp = c & (n == 4 ? 0x07 : n == 3 ? 0x0F : 0x1F);
+    for (int k = 1; k < n && p[k] != '\0'; ++k)
+      cp = (cp << 6) | (static_cast<uint8_t>(p[k]) & 0x3F);
+    return cp;
+  };
+  uint16_t prevStart = static_cast<uint16_t>(pos - 1);
+  while (prevStart > 0 && (s[prevStart] & 0xC0) == 0x80)
+    --prevStart;
+  const uint32_t prev = decodeAt(s + prevStart);
+  const uint32_t cp = decodeAt(s + pos);
+  if (cp >= 0x0300 && cp <= 0x036F)
+    return false;
+  return thai::clusterBoundary(prev, cp);
+}
+
 // SDK-owned text layout: greedy word wrap up to style.maxLines, hard breaks
 // on '\n', character-level breaking for words wider than the rect, ellipsis
 // on the last line when text remains, alignment, and vertical centering of
@@ -837,8 +864,13 @@ inline void layoutText(const DrawTarget &target, const Rect rect,
       while (lineStart[len] != '\0' && lineStart[len] != ' ' &&
              lineStart[len] != '\n') {
         uint16_t next = static_cast<uint16_t>(len + 1);
-        while ((lineStart[next] & 0xC0) == 0x80)
-          ++next; // keep codepoints whole
+        while (true) {
+          while ((lineStart[next] & 0xC0) == 0x80)
+            ++next; // keep codepoints whole
+          if (clusterCutAt(lineStart, next))
+            break; // ...and clusters (Thai marks stay on their base)
+          ++next;
+        }
         if (next > MAX_LINE_BYTES ||
             (len > 0 && widthOf(lineStart, next, false) > rect.width))
           break;
@@ -864,8 +896,9 @@ inline void layoutText(const DrawTarget &target, const Rect rect,
     last.ellipsis = true;
     while (last.len > 0 && widthOf(last.begin, last.len, true) > rect.width) {
       --last.len;
-      while (last.len > 0 && (last.begin[last.len] & 0xC0) == 0x80)
-        --last.len; // codepoint boundary
+      while (last.len > 0 && ((last.begin[last.len] & 0xC0) == 0x80 ||
+                              !clusterCutAt(last.begin, last.len)))
+        --last.len; // codepoint and cluster boundary
     }
   }
 
